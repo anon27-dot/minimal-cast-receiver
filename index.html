@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MinimalCastDisplay Receiver</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: #000000;
+      color: #ffffff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    #stage {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000000;
+    }
+
+    #screen {
+      width: 100vw;
+      height: 100vh;
+      object-fit: contain;
+      background: #000000;
+    }
+
+    #statusOverlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      background: #000000;
+      color: #ffffff;
+      text-align: center;
+      pointer-events: none;
+    }
+
+    #statusOverlay.hidden {
+      display: none;
+    }
+
+    #statusTitle {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+    }
+
+    #statusSubtitle {
+      font-size: 16px;
+      color: #cccccc;
+      letter-spacing: 0.03em;
+    }
+  </style>
+  <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="screen" width="1280" height="720"></canvas>
+  </div>
+
+  <div id="statusOverlay">
+    <div id="statusTitle">MinimalCastDisplay</div>
+    <div id="statusSubtitle">Waiting for MinimalCastDisplay...</div>
+  </div>
+
+  <script>
+    (() => {
+      const NAMESPACE = 'urn:x-cast:com.minimalcast.display';
+      const MAX_PENDING_FRAMES = 3;
+
+      const canvas = document.getElementById('screen');
+      const ctx = canvas.getContext('2d', { alpha: false });
+      const statusOverlay = document.getElementById('statusOverlay');
+      const statusSubtitle = document.getElementById('statusSubtitle');
+
+      const pendingFrames = new Map();
+      let latestCompletedId = -1;
+      let hasFirstFrame = false;
+      let activeRenderId = -1;
+
+      function pruneOldFrames(cutoffId) {
+        for (const key of pendingFrames.keys()) {
+          if (key <= cutoffId) {
+            pendingFrames.delete(key);
+          }
+        }
+        // Keep memory strictly bounded on 2nd Gen Chromecast hardware
+        if (pendingFrames.size > MAX_PENDING_FRAMES) {
+          const sorted = Array.from(pendingFrames.keys()).sort((a, b) => a - b);
+          while (pendingFrames.size > MAX_PENDING_FRAMES && sorted.length > 0) {
+            pendingFrames.delete(sorted.shift());
+          }
+        }
+      }
+
+      function renderAssembledFrame(frameId, mime, base64Data) {
+        if (frameId < latestCompletedId) {
+          return;
+        }
+        latestCompletedId = frameId;
+        pruneOldFrames(frameId);
+
+        const img = new Image();
+        img.onload = () => {
+          // Drop stale image decode if a newer frame already finished drawing
+          if (frameId < activeRenderId) {
+            return;
+          }
+          activeRenderId = frameId;
+
+          if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+            canvas.width = img.naturalWidth || 1280;
+            canvas.height = img.naturalHeight || 720;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+          if (!hasFirstFrame) {
+            hasFirstFrame = true;
+            statusOverlay.classList.add('hidden');
+          }
+        };
+        img.onerror = () => {
+          // Ignore malformed frame quietly and wait for next complete frame
+        };
+        img.src = `data:${mime};base64,${base64Data}`;
+      }
+
+      function handleFrameChunk(msg) {
+        const frameId = Number(msg.id);
+        const idx = Number(msg.idx);
+        const total = Number(msg.total);
+        const mime = msg.mime === 'image/jpeg' ? 'image/jpeg' : 'image/webp';
+        const data = typeof msg.data === 'string' ? msg.data : '';
+
+        if (!Number.isFinite(frameId) || !Number.isFinite(idx) || !Number.isFinite(total)) {
+          return;
+        }
+        if (total <= 0 || idx < 0 || idx >= total || data.length === 0) {
+          return;
+        }
+        // Ignore chunks belonging to frames older than the latest completed frame
+        if (frameId <= latestCompletedId) {
+          return;
+        }
+
+        let entry = pendingFrames.get(frameId);
+        if (!entry) {
+          entry = {
+            total: total,
+            received: 0,
+            mime: mime,
+            chunks: new Array(total)
+          };
+          pendingFrames.set(frameId, entry);
+          pruneOldFrames(latestCompletedId);
+        }
+
+        if (entry.chunks[idx] === undefined) {
+          entry.chunks[idx] = data;
+          entry.received += 1;
+        }
+
+        if (entry.received === entry.total) {
+          pendingFrames.delete(frameId);
+          const fullBase64 = entry.chunks.join('');
+          renderAssembledFrame(frameId, entry.mime, fullBase64);
+        }
+      }
+
+      function handleIncomingMessage(rawData) {
+        let msg = rawData;
+        if (typeof rawData === 'string') {
+          try {
+            msg = JSON.parse(rawData);
+          } catch (_) {
+            return;
+          }
+        }
+        if (!msg || typeof msg !== 'object') {
+          return;
+        }
+        if (msg.type === 'ping') {
+          return;
+        }
+        if (msg.type === 'frame') {
+          handleFrameChunk(msg);
+        }
+      }
+
+      const context = cast.framework.CastReceiverContext.getInstance();
+
+      context.addCustomMessageListener(NAMESPACE, (event) => {
+        if (event && event.data !== undefined) {
+          handleIncomingMessage(event.data);
+        }
+      });
+
+      context.addEventListener(cast.framework.system.EventType.READY, () => {
+        statusSubtitle.textContent = 'Ready — Waiting for MinimalCastDisplay...';
+      });
+
+      context.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, () => {
+        if (context.getSenders().length === 0) {
+          pendingFrames.clear();
+          latestCompletedId = -1;
+          activeRenderId = -1;
+          hasFirstFrame = false;
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          statusSubtitle.textContent = 'Waiting for MinimalCastDisplay...';
+          statusOverlay.classList.remove('hidden');
+        }
+      });
+
+      const options = new cast.framework.CastReceiverOptions();
+      options.disableIdleTimeout = true;
+      options.skipPlayersLoad = true;
+      options.maxInactivity = 3600;
+      options.customNamespaces = {};
+      options.customNamespaces[NAMESPACE] = cast.framework.system.MessageType.JSON;
+
+      context.start(options);
+    })();
+  </script>
+</body>
+</html>
