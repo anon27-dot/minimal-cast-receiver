@@ -182,6 +182,17 @@
         }
       }
 
+      function resetToWaiting(subtitleText) {
+        pendingFrames.clear();
+        latestCompletedId = -1;
+        activeRenderId = -1;
+        hasFirstFrame = false;
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        statusSubtitle.textContent = subtitleText || 'Waiting for MinimalCastDisplay...';
+        statusOverlay.classList.remove('hidden');
+      }
+
       function handleIncomingMessage(rawData) {
         let msg = rawData;
         if (typeof rawData === 'string') {
@@ -195,6 +206,10 @@
           return;
         }
         if (msg.type === 'ping') {
+          return;
+        }
+        if (msg.type === 'clear') {
+          resetToWaiting('Waiting for MinimalCastDisplay...');
           return;
         }
         if (msg.type === 'frame') {
@@ -214,17 +229,19 @@
         statusSubtitle.textContent = 'Ready — Waiting for MinimalCastDisplay...';
       });
 
-      context.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, () => {
-        if (context.getSenders().length === 0) {
-          pendingFrames.clear();
-          latestCompletedId = -1;
-          activeRenderId = -1;
-          hasFirstFrame = false;
-          ctx.fillStyle = '#000000';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          statusSubtitle.textContent = 'Waiting for MinimalCastDisplay...';
-          statusOverlay.classList.remove('hidden');
+      context.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, (event) => {
+        const senders = context.getSenders();
+        const noneRemaining = senders.length === 0 ||
+          (event && event.senderId && senders.every((s) => s.id === event.senderId));
+        if (noneRemaining) {
+          resetToWaiting('Disconnected — Waiting for MinimalCastDisplay...');
         }
+        // Double-check after CAF finishes updating its sender list
+        window.setTimeout(() => {
+          if (context.getSenders().length === 0) {
+            resetToWaiting('Disconnected — Waiting for MinimalCastDisplay...');
+          }
+        }, 200);
       });
 
       const options = new cast.framework.CastReceiverOptions();
