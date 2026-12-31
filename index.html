@@ -1,0 +1,807 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MinimalCastDisplay Receiver</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: #000000;
+      color: #ffffff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    #stage {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000000;
+    }
+
+    #screenWrap {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      max-width: 177.7778vh;
+      max-height: 56.25vw;
+      overflow: hidden;
+      background: #000000;
+    }
+
+    #screen {
+      width: 100%;
+      height: 100%;
+      display: block;
+      background: #000000;
+    }
+
+    /* GPU-composited 60 FPS TV cursor overlay (zero WebP re-encoding on mouse move) */
+    #tvCursor {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 24px;
+      height: 32px;
+      pointer-events: none;
+      transform-origin: 0 0;
+      transform: translate3d(-100px, -100px, 0);
+      will-change: transform;
+      display: none;
+      z-index: 20;
+    }
+
+    #tvClickRing {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 36px;
+      height: 36px;
+      margin-left: -18px;
+      margin-top: -18px;
+      border-radius: 50%;
+      border: 3px solid rgba(56, 189, 248, 0.92);
+      box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.85);
+      pointer-events: none;
+      transform: translate3d(-100px, -100px, 0) scale(0.6);
+      opacity: 0;
+      transition: transform 0.22s ease-out, opacity 0.22s ease-out;
+      will-change: transform, opacity;
+      z-index: 19;
+    }
+
+    #tvClickRing.active {
+      opacity: 1;
+    }
+
+    #statusOverlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      background: #000000;
+      color: #ffffff;
+      text-align: center;
+      pointer-events: none;
+      z-index: 30;
+    }
+
+    #statusOverlay.hidden {
+      display: none;
+    }
+
+    #statusTitle {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+    }
+
+    #statusSubtitle {
+      font-size: 16px;
+      color: #cccccc;
+      letter-spacing: 0.03em;
+    }
+  </style>
+  <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+</head>
+<body>
+  <div id="stage">
+    <div id="screenWrap">
+      <canvas id="screen" width="1280" height="720"></canvas>
+      <div id="tvClickRing"></div>
+      <svg id="tvCursor" viewBox="0 0 24 32" aria-hidden="true">
+        <path id="tvCursorPath" d="M1,1 L1,25 L7.5,19.5 L12.5,28.5 L16.5,26.5 L11.5,17.5 L19,17.5 Z"
+              fill="#FFFFFF" stroke="#000000" stroke-width="2.4" stroke-linejoin="round" />
+      </svg>
+    </div>
+  </div>
+
+  <div id="statusOverlay">
+    <div id="statusTitle">MinimalCastDisplay</div>
+    <div id="statusSubtitle">Waiting for MinimalCastDisplay...</div>
+  </div>
+
+  <script>
+    (() => {
+      const NAMESPACE = 'urn:x-cast:com.minimalcast.display';
+      const MAX_PENDING_FRAMES = 3;
+      const VIRTUAL_W = 1280;
+      const VIRTUAL_H = 720;
+
+      const screenWrap = document.getElementById('screenWrap');
+      const canvas = document.getElementById('screen');
+      const ctx = canvas.getContext('2d', { alpha: false });
+      const tvCursor = document.getElementById('tvCursor');
+      const tvCursorPath = document.getElementById('tvCursorPath');
+      const tvClickRing = document.getElementById('tvClickRing');
+      const statusOverlay = document.getElementById('statusOverlay');
+      const statusSubtitle = document.getElementById('statusSubtitle');
+
+      const pendingFrames = new Map();
+      let latestCompletedId = -1;
+      let hasFirstFrame = false;
+      let activeCastRenderId = -1;
+      let activeLanRenderId = -1;
+      let activeSenderId = undefined;
+
+      // Smooth hardware cursor overlay state
+      let cursorX = VIRTUAL_W / 2;
+      let cursorY = VIRTUAL_H / 2;
+      let cursorVisible = false;
+      let cursorScale = 1.0;
+      let cursorHighContrast = false;
+      let clickRingTimer = null;
+
+      // Offscreen scratch canvas for tear-free Scroll Copy blits (never self-drawImage on TV canvas)
+      const copyCanvas = document.createElement('canvas');
+      const copyCtx = copyCanvas.getContext('2d', { alpha: false });
+
+      // Optional direct LAN WebSocket fast path (binary WebP keyframes + MCD1 patch/scroll deltas)
+      const LAN_RECONNECT_DELAYS_MS = [3000, 6000, 12000];
+      const MAX_LAN_QUEUE = 12;
+      const KEYFRAME_REQUEST_COOLDOWN_MS = 500;
+      let lanWs = null;
+      let lanWsUrl = null;
+      let lanWsConnected = false;
+      let lanReconnectTimer = null;
+      let lanReconnectAttempts = 0;
+      let lanFrameSeq = 1000000;
+      let lanDecodeInFlight = false;
+      let lanQueue = [];
+      let hasLanBaseline = false;
+      let awaitingKeyframe = false;
+      let lastKeyframeRequestMs = 0;
+      let resetEpoch = 0;
+
+      function sendCapabilities(senderId) {
+        const target = senderId || activeSenderId;
+        try {
+          context.sendCustomMessage(NAMESPACE, target, {
+            type: 'capabilities',
+            cursorOverlay: true,
+            cursorStyle: true,
+            partialUpdates: true,
+            scrollCopy: true,
+            lanWsActive: lanWsConnected,
+            version: 4
+          });
+        } catch (_) {
+          // Ignore if no sender attached yet
+        }
+      }
+
+      function updateCursorOverlay(x, y, visible, click, scale, highContrast) {
+        const rect = screenWrap.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+
+        cursorX = Math.max(0, Math.min(VIRTUAL_W - 1, Number(x) || 0));
+        cursorY = Math.max(0, Math.min(VIRTUAL_H - 1, Number(y) || 0));
+        cursorVisible = visible !== false;
+        const parsedScale = Number(scale);
+        cursorScale = (Number.isFinite(parsedScale) && parsedScale >= 0.8 && parsedScale <= 2.4) ? parsedScale : 1.0;
+        cursorHighContrast = !!highContrast;
+
+        if (tvCursorPath) {
+          tvCursorPath.setAttribute('fill', cursorHighContrast ? '#FACC15' : '#FFFFFF');
+          tvCursorPath.setAttribute('stroke-width', cursorHighContrast ? '3.0' : '2.4');
+        }
+
+        const px = (cursorX / VIRTUAL_W) * rect.width;
+        const py = (cursorY / VIRTUAL_H) * rect.height;
+
+        if (cursorVisible) {
+          tvCursor.style.display = 'block';
+          tvCursor.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) scale(${cursorScale.toFixed(2)})`;
+        } else {
+          tvCursor.style.display = 'none';
+        }
+
+        if (click) {
+          if (clickRingTimer) {
+            window.clearTimeout(clickRingTimer);
+          }
+          tvClickRing.style.transition = 'none';
+          tvClickRing.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) scale(0.55)`;
+          tvClickRing.classList.add('active');
+          // Trigger reflow for crisp expanding click ring
+          void tvClickRing.offsetWidth;
+          tvClickRing.style.transition = 'transform 0.22s ease-out, opacity 0.22s ease-out';
+          tvClickRing.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0) scale(1.18)`;
+          clickRingTimer = window.setTimeout(() => {
+            tvClickRing.classList.remove('active');
+            clickRingTimer = null;
+          }, 220);
+        }
+      }
+
+      window.addEventListener('resize', () => {
+        if (cursorVisible) {
+          updateCursorOverlay(cursorX, cursorY, true, false, cursorScale, cursorHighContrast);
+        }
+      });
+
+      function clearLanReconnectTimer() {
+        if (lanReconnectTimer) {
+          window.clearTimeout(lanReconnectTimer);
+          lanReconnectTimer = null;
+        }
+      }
+
+      function requestKeyframe() {
+        awaitingKeyframe = true;
+        hasLanBaseline = false;
+        const now = Date.now();
+        if (now - lastKeyframeRequestMs < KEYFRAME_REQUEST_COOLDOWN_MS) return;
+        lastKeyframeRequestMs = now;
+        try {
+          if (lanWs && lanWs.readyState === WebSocket.OPEN) {
+            lanWs.send('keyframe');
+          }
+        } catch (_) {}
+      }
+
+      function isMcdDelta(bytes) {
+        return bytes.length >= 6 &&
+          bytes[0] === 0x4D && // 'M'
+          bytes[1] === 0x43 && // 'C'
+          bytes[2] === 0x44 && // 'D'
+          bytes[3] === 0x01;   // v1
+      }
+
+      function closeLanWebSocket() {
+        clearLanReconnectTimer();
+        lanReconnectAttempts = 0;
+        lanWsConnected = false;
+        lanWsUrl = null;
+        lanQueue.length = 0;
+        hasLanBaseline = false;
+        awaitingKeyframe = false;
+        latestCompletedId = -1;
+        activeCastRenderId = -1;
+        if (lanWs) {
+          try { lanWs.close(); } catch (_) {}
+          lanWs = null;
+        }
+      }
+
+      function connectLanWebSocket(url, isRetry) {
+        if (!url || typeof url !== 'string') return;
+        if (lanWs && lanWsUrl === url && (lanWs.readyState === WebSocket.OPEN || lanWs.readyState === WebSocket.CONNECTING)) {
+          return;
+        }
+        clearLanReconnectTimer();
+        if (!isRetry) {
+          lanReconnectAttempts = 0;
+        }
+        if (lanWs) {
+          const oldWs = lanWs;
+          lanWs = null;
+          lanWsConnected = false;
+          try { oldWs.close(); } catch (_) {}
+        }
+        lanQueue.length = 0;
+        hasLanBaseline = false;
+        awaitingKeyframe = false;
+        lanWsUrl = url;
+        try {
+          const ws = new WebSocket(url);
+          ws.binaryType = 'arraybuffer';
+          lanWs = ws;
+
+          ws.onopen = () => {
+            if (lanWs !== ws) return;
+            lanReconnectAttempts = 0;
+            lanWsConnected = true;
+            hasLanBaseline = false;
+            awaitingKeyframe = false;
+            lanQueue.length = 0;
+            activeLanRenderId = -1;
+            sendCapabilities();
+          };
+
+          ws.onmessage = (evt) => {
+            if (lanWs !== ws) return;
+            if (typeof evt.data === 'string') {
+              handleIncomingMessage(evt.data);
+              return;
+            }
+            if (evt.data instanceof ArrayBuffer) {
+              enqueueLanPacket(evt.data);
+              return;
+            }
+            if (evt.data instanceof Blob && typeof evt.data.arrayBuffer === 'function') {
+              evt.data.arrayBuffer().then((buf) => {
+                if (lanWs === ws) enqueueLanPacket(buf);
+              }).catch(() => {});
+            }
+          };
+
+          ws.onerror = () => {
+            if (lanWs !== ws) return;
+            lanWsConnected = false;
+            hasLanBaseline = false;
+            sendCapabilities();
+          };
+
+          ws.onclose = () => {
+            if (lanWs !== ws) return;
+            const wasConnected = lanWsConnected;
+            const reconnectUrl = lanWsUrl;
+            lanWsConnected = false;
+            lanWs = null;
+            lanQueue.length = 0;
+            hasLanBaseline = false;
+            awaitingKeyframe = false;
+            // Reset Cast frame tracking so Cast fallback frames render immediately
+            latestCompletedId = -1;
+            activeCastRenderId = -1;
+            if (wasConnected) {
+              sendCapabilities();
+            }
+            if (reconnectUrl) {
+              const idx = Math.min(lanReconnectAttempts, LAN_RECONNECT_DELAYS_MS.length - 1);
+              lanReconnectAttempts++;
+              const delayMs = LAN_RECONNECT_DELAYS_MS[idx];
+              clearLanReconnectTimer();
+              lanReconnectTimer = window.setTimeout(() => {
+                lanReconnectTimer = null;
+                if (lanWsUrl === reconnectUrl && !lanWsConnected) {
+                  connectLanWebSocket(reconnectUrl, true);
+                }
+              }, delayMs);
+            }
+          };
+        } catch (_) {
+          // Mixed-content or LAN isolation blocked ws:// — fall back silently to Cast channel
+          lanWsConnected = false;
+          lanWs = null;
+          hasLanBaseline = false;
+          latestCompletedId = -1;
+          activeCastRenderId = -1;
+          sendCapabilities();
+        }
+      }
+
+      function decodeWebpBlob(blob) {
+        if (typeof createImageBitmap === 'function') {
+          return createImageBitmap(blob).then((bitmap) => ({
+            source: bitmap,
+            width: bitmap.width,
+            height: bitmap.height,
+            release: () => { try { bitmap.close(); } catch (_) {} }
+          }));
+        }
+        return new Promise((resolve, reject) => {
+          const url = URL.createObjectURL(blob);
+          const img = new Image();
+          img.onload = () => {
+            resolve({
+              source: img,
+              width: img.naturalWidth,
+              height: img.naturalHeight,
+              release: () => { try { URL.revokeObjectURL(url); } catch (_) {} }
+            });
+          };
+          img.onerror = (err) => {
+            try { URL.revokeObjectURL(url); } catch (_) {}
+            reject(err);
+          };
+          img.src = url;
+        });
+      }
+
+      function enqueueLanPacket(arrayBuffer) {
+        if (!(arrayBuffer instanceof ArrayBuffer) || arrayBuffer.byteLength < 6) return;
+        const bytes = new Uint8Array(arrayBuffer);
+        const delta = isMcdDelta(bytes);
+
+        if (!delta) {
+          // Full keyframe supersedes any queued older keyframes/deltas
+          lanQueue.length = 0;
+          awaitingKeyframe = false;
+          lanQueue.push({ bytes: bytes, isDelta: false });
+        } else {
+          if (awaitingKeyframe) {
+            return;
+          }
+          if (lanQueue.length >= MAX_LAN_QUEUE) {
+            lanQueue.length = 0;
+            requestKeyframe();
+            return;
+          }
+          lanQueue.push({ bytes: bytes, isDelta: true });
+        }
+        drainLanQueue();
+      }
+
+      function drainLanQueue() {
+        if (lanDecodeInFlight || lanQueue.length === 0 || !lanWsConnected) return;
+        const packet = lanQueue.shift();
+        lanDecodeInFlight = true;
+        const seq = ++lanFrameSeq;
+        const epoch = resetEpoch;
+
+        processLanPacket(packet.bytes, packet.isDelta, seq, epoch)
+          .catch(() => {
+            if (packet.isDelta && epoch === resetEpoch) {
+              lanQueue.length = 0;
+              requestKeyframe();
+            }
+          })
+          .finally(() => {
+            lanDecodeInFlight = false;
+            if (lanQueue.length > 0 && lanWsConnected) {
+              drainLanQueue();
+            }
+          });
+      }
+
+      function processLanPacket(bytes, isDelta, seq, epoch) {
+        if (!isDelta) {
+          const blob = new Blob([bytes], { type: 'image/webp' });
+          return decodeWebpBlob(blob).then((decoded) => {
+            try {
+              if (epoch !== resetEpoch || seq < activeLanRenderId) return;
+              activeLanRenderId = seq;
+              const w = decoded.width || VIRTUAL_W;
+              const h = decoded.height || VIRTUAL_H;
+              if (canvas.width !== w || canvas.height !== h) {
+                canvas.width = w;
+                canvas.height = h;
+              }
+              ctx.drawImage(decoded.source, 0, 0, canvas.width, canvas.height);
+              hasLanBaseline = true;
+              awaitingKeyframe = false;
+              if (!hasFirstFrame) {
+                hasFirstFrame = true;
+                statusOverlay.classList.add('hidden');
+              }
+            } finally {
+              decoded.release();
+            }
+          });
+        }
+
+        if (!hasLanBaseline) {
+          requestKeyframe();
+          return Promise.resolve();
+        }
+
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const op = bytes[4];
+
+        if (op === 1) {
+          // Patch: 18-byte header + WebP
+          if (bytes.byteLength <= 18) {
+            requestKeyframe();
+            return Promise.resolve();
+          }
+          const frameW = view.getUint16(6, true);
+          const frameH = view.getUint16(8, true);
+          const rectX = view.getUint16(10, true);
+          const rectY = view.getUint16(12, true);
+          const rectW = view.getUint16(14, true);
+          const rectH = view.getUint16(16, true);
+          if (frameW !== canvas.width || frameH !== canvas.height ||
+              rectW <= 0 || rectH <= 0 ||
+              rectX + rectW > frameW || rectY + rectH > frameH) {
+            requestKeyframe();
+            return Promise.resolve();
+          }
+          const patchBytes = bytes.subarray(18);
+          const blob = new Blob([patchBytes], { type: 'image/webp' });
+          return decodeWebpBlob(blob).then((decoded) => {
+            try {
+              if (epoch !== resetEpoch || seq < activeLanRenderId || !hasLanBaseline) return;
+              if (canvas.width !== frameW || canvas.height !== frameH) {
+                requestKeyframe();
+                return;
+              }
+              activeLanRenderId = seq;
+              ctx.drawImage(decoded.source, rectX, rectY, rectW, rectH);
+              if (!hasFirstFrame) {
+                hasFirstFrame = true;
+                statusOverlay.classList.add('hidden');
+              }
+            } finally {
+              decoded.release();
+            }
+          });
+        }
+
+        if (op === 2) {
+          // ScrollCopy + Strip: 28-byte header + WebP strip
+          if (bytes.byteLength < 28) {
+            requestKeyframe();
+            return Promise.resolve();
+          }
+          const frameW = view.getUint16(6, true);
+          const frameH = view.getUint16(8, true);
+          const copyX = view.getUint16(10, true);
+          const copyW = view.getUint16(12, true);
+          const srcY = view.getUint16(14, true);
+          const dstY = view.getUint16(16, true);
+          const copyH = view.getUint16(18, true);
+          const stripX = view.getUint16(20, true);
+          const stripY = view.getUint16(22, true);
+          const stripW = view.getUint16(24, true);
+          const stripH = view.getUint16(26, true);
+
+          if (frameW !== canvas.width || frameH !== canvas.height ||
+              copyW <= 0 || copyH <= 0 ||
+              copyX + copyW > frameW ||
+              srcY + copyH > frameH || dstY + copyH > frameH) {
+            requestKeyframe();
+            return Promise.resolve();
+          }
+
+          const hasStrip = stripW > 0 && stripH > 0 && bytes.byteLength > 28;
+          if (hasStrip && (stripX + stripW > frameW || stripY + stripH > frameH)) {
+            requestKeyframe();
+            return Promise.resolve();
+          }
+
+          const applyScrollCopy = (decodedStrip) => {
+            if (epoch !== resetEpoch || seq < activeLanRenderId || !hasLanBaseline) return;
+            if (canvas.width !== frameW || canvas.height !== frameH) {
+              requestKeyframe();
+              return;
+            }
+            activeLanRenderId = seq;
+            if (copyCanvas.width !== copyW || copyCanvas.height !== copyH) {
+              copyCanvas.width = copyW;
+              copyCanvas.height = copyH;
+            }
+            // Copy from main canvas into offscreen scratch buffer, then blit shifted + draw new strip atomically
+            copyCtx.drawImage(canvas, copyX, srcY, copyW, copyH, 0, 0, copyW, copyH);
+            ctx.drawImage(copyCanvas, 0, 0, copyW, copyH, copyX, dstY, copyW, copyH);
+            if (decodedStrip) {
+              ctx.drawImage(decodedStrip.source, stripX, stripY, stripW, stripH);
+            }
+            if (!hasFirstFrame) {
+              hasFirstFrame = true;
+              statusOverlay.classList.add('hidden');
+            }
+          };
+
+          if (!hasStrip) {
+            applyScrollCopy(null);
+            return Promise.resolve();
+          }
+          const stripBytes = bytes.subarray(28);
+          const blob = new Blob([stripBytes], { type: 'image/webp' });
+          return decodeWebpBlob(blob).then((decoded) => {
+            try {
+              applyScrollCopy(decoded);
+            } finally {
+              decoded.release();
+            }
+          });
+        }
+
+        // Unknown opcode — request a clean keyframe
+        requestKeyframe();
+        return Promise.resolve();
+      }
+
+      function pruneOldFrames(cutoffId) {
+        for (const key of pendingFrames.keys()) {
+          if (key <= cutoffId) {
+            pendingFrames.delete(key);
+          }
+        }
+        if (pendingFrames.size > MAX_PENDING_FRAMES) {
+          const sorted = Array.from(pendingFrames.keys()).sort((a, b) => a - b);
+          while (pendingFrames.size > MAX_PENDING_FRAMES && sorted.length > 0) {
+            pendingFrames.delete(sorted.shift());
+          }
+        }
+      }
+
+      function renderAssembledFrame(frameId, mime, base64Data) {
+        if (frameId < latestCompletedId) {
+          return;
+        }
+        latestCompletedId = frameId;
+        pruneOldFrames(frameId);
+
+        const epoch = resetEpoch;
+        const img = new Image();
+        img.onload = () => {
+          if (epoch !== resetEpoch || frameId < activeCastRenderId) {
+            return;
+          }
+          activeCastRenderId = frameId;
+
+          if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+            canvas.width = img.naturalWidth || VIRTUAL_W;
+            canvas.height = img.naturalHeight || VIRTUAL_H;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          hasLanBaseline = false;
+
+          if (!hasFirstFrame) {
+            hasFirstFrame = true;
+            statusOverlay.classList.add('hidden');
+          }
+        };
+        img.onerror = () => {};
+        img.src = `data:${mime};base64,${base64Data}`;
+      }
+
+      function handleFrameChunk(msg) {
+        const frameId = Number(msg.id);
+        const idx = Number(msg.idx);
+        const total = Number(msg.total);
+        const mime = msg.mime === 'image/jpeg' ? 'image/jpeg' : 'image/webp';
+        const data = typeof msg.data === 'string' ? msg.data : '';
+
+        if (!Number.isFinite(frameId) || !Number.isFinite(idx) || !Number.isFinite(total)) {
+          return;
+        }
+        if (total <= 0 || idx < 0 || idx >= total || data.length === 0) {
+          return;
+        }
+        if (frameId <= latestCompletedId) {
+          return;
+        }
+
+        let entry = pendingFrames.get(frameId);
+        if (!entry) {
+          entry = {
+            total: total,
+            received: 0,
+            mime: mime,
+            chunks: new Array(total)
+          };
+          pendingFrames.set(frameId, entry);
+          pruneOldFrames(latestCompletedId);
+        }
+
+        if (entry.chunks[idx] === undefined) {
+          entry.chunks[idx] = data;
+          entry.received += 1;
+        }
+
+        if (entry.received === entry.total) {
+          pendingFrames.delete(frameId);
+          const fullBase64 = entry.chunks.join('');
+          renderAssembledFrame(frameId, entry.mime, fullBase64);
+        }
+      }
+
+      function resetToWaiting(subtitleText) {
+        resetEpoch += 1;
+        closeLanWebSocket();
+        pendingFrames.clear();
+        latestCompletedId = -1;
+        activeCastRenderId = -1;
+        activeLanRenderId = -1;
+        hasFirstFrame = false;
+        cursorVisible = false;
+        tvCursor.style.display = 'none';
+        tvClickRing.classList.remove('active');
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        statusSubtitle.textContent = subtitleText || 'Waiting for MinimalCastDisplay...';
+        statusOverlay.classList.remove('hidden');
+      }
+
+      function handleIncomingMessage(rawData, senderId) {
+        if (senderId) {
+          activeSenderId = senderId;
+        }
+        let msg = rawData;
+        if (typeof rawData === 'string') {
+          try {
+            msg = JSON.parse(rawData);
+          } catch (_) {
+            return;
+          }
+        }
+        if (!msg || typeof msg !== 'object') {
+          return;
+        }
+        if (msg.type === 'ping') {
+          return;
+        }
+        if (msg.type === 'hello') {
+          sendCapabilities(senderId);
+          if (msg.wsUrl) {
+            connectLanWebSocket(msg.wsUrl);
+          } else {
+            closeLanWebSocket();
+          }
+          return;
+        }
+        if (msg.type === 'cursor') {
+          updateCursorOverlay(msg.x, msg.y, msg.v !== false, !!msg.click, msg.s, msg.hc);
+          return;
+        }
+        if (msg.type === 'clear') {
+          resetToWaiting('Waiting for MinimalCastDisplay...');
+          return;
+        }
+        if (msg.type === 'frame') {
+          handleFrameChunk(msg);
+        }
+      }
+
+      const context = cast.framework.CastReceiverContext.getInstance();
+
+      context.addCustomMessageListener(NAMESPACE, (event) => {
+        if (event && event.data !== undefined) {
+          handleIncomingMessage(event.data, event.senderId);
+        }
+      });
+
+      context.addEventListener(cast.framework.system.EventType.READY, () => {
+        statusSubtitle.textContent = 'Ready — Waiting for MinimalCastDisplay...';
+      });
+
+      context.addEventListener(cast.framework.system.EventType.SENDER_CONNECTED, (event) => {
+        if (event && event.senderId) {
+          activeSenderId = event.senderId;
+          sendCapabilities(event.senderId);
+        }
+      });
+
+      context.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, (event) => {
+        const senders = context.getSenders();
+        const noneRemaining = senders.length === 0 ||
+          (event && event.senderId && senders.every((s) => s.id === event.senderId));
+        if (noneRemaining) {
+          resetToWaiting('Disconnected — Waiting for MinimalCastDisplay...');
+        }
+        window.setTimeout(() => {
+          if (context.getSenders().length === 0) {
+            resetToWaiting('Disconnected — Waiting for MinimalCastDisplay...');
+          }
+        }, 200);
+      });
+
+      const options = new cast.framework.CastReceiverOptions();
+      options.disableIdleTimeout = true;
+      options.skipPlayersLoad = true;
+      options.maxInactivity = 3600;
+      options.customNamespaces = {};
+      options.customNamespaces[NAMESPACE] = cast.framework.system.MessageType.JSON;
+
+      context.start(options);
+    })();
+  </script>
+</body>
+</html>
